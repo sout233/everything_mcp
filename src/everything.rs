@@ -23,6 +23,155 @@ extern "system" {
     fn LoadLibraryW(lp_lib_file_name: *const u16) -> *mut c_void;
     fn GetProcAddress(h_module: *mut c_void, lp_proc_name: *const u8) -> *mut c_void;
     fn FreeLibrary(h_lib_module: *mut c_void) -> i32;
+    fn CloseHandle(h_object: *mut c_void) -> i32;
+    fn GetCurrentProcess() -> *mut c_void;
+    fn GetCurrentThreadId() -> u32;
+    fn CreateToolhelp32Snapshot(dw_flags: u32, th32_process_id: u32) -> *mut c_void;
+    fn Process32FirstW(h_snapshot: *mut c_void, lppe: *mut ProcessEntry32W) -> i32;
+    fn Process32NextW(h_snapshot: *mut c_void, lppe: *mut ProcessEntry32W) -> i32;
+}
+
+#[link(name = "advapi32")]
+extern "system" {
+    fn OpenProcessToken(
+        process_handle: *mut c_void,
+        desired_access: u32,
+        token_handle: *mut *mut c_void,
+    ) -> i32;
+    fn GetTokenInformation(
+        token_handle: *mut c_void,
+        token_information_class: u32,
+        token_information: *mut c_void,
+        token_information_length: u32,
+        return_length: *mut u32,
+    ) -> i32;
+}
+
+#[link(name = "user32")]
+extern "system" {
+    fn GetThreadDesktop(dw_thread_id: u32) -> *mut c_void;
+    fn GetUserObjectInformationW(
+        h_obj: *mut c_void,
+        n_index: i32,
+        pv_info: *mut c_void,
+        n_length: u32,
+        lpn_length_needed: *mut u32,
+    ) -> i32;
+}
+
+#[repr(C)]
+struct ProcessEntry32W {
+    dw_size: u32,
+    cnt_usage: u32,
+    th32_process_id: u32,
+    th32_default_heap_id: usize,
+    th32_module_id: u32,
+    cnt_threads: u32,
+    th32_parent_process_id: u32,
+    pc_pri_class_base: i32,
+    dw_flags: u32,
+    sz_exe_file: [u16; 260],
+}
+
+fn is_everything_running() -> bool {
+    const TH32CS_SNAPPROCESS: u32 = 0x0000_0002;
+    const INVALID_HANDLE_VALUE: *mut c_void = -1isize as *mut c_void;
+
+    unsafe {
+        let snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+        if snapshot.is_null() || snapshot == INVALID_HANDLE_VALUE {
+            return false;
+        }
+        let mut entry: ProcessEntry32W = std::mem::zeroed();
+        entry.dw_size = std::mem::size_of::<ProcessEntry32W>() as u32;
+        let mut found = false;
+        if Process32FirstW(snapshot, &mut entry) != 0 {
+            loop {
+                let len = entry
+                    .sz_exe_file
+                    .iter()
+                    .position(|&c| c == 0)
+                    .unwrap_or(entry.sz_exe_file.len());
+                let name = String::from_utf16_lossy(&entry.sz_exe_file[..len]);
+                if name.eq_ignore_ascii_case("Everything.exe") {
+                    found = true;
+                    break;
+                }
+                if Process32NextW(snapshot, &mut entry) == 0 {
+                    break;
+                }
+            }
+        }
+        CloseHandle(snapshot);
+        found
+    }
+}
+
+fn is_process_elevated() -> bool {
+    const TOKEN_QUERY: u32 = 0x0008;
+    const TOKEN_ELEVATION: u32 = 20;
+
+    unsafe {
+        let mut token: *mut c_void = std::ptr::null_mut();
+        if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) == 0 {
+            return false;
+        }
+        let mut elevated: u32 = 0;
+        let mut ret_len: u32 = 0;
+        let ok = GetTokenInformation(
+            token,
+            TOKEN_ELEVATION,
+            (&mut elevated as *mut u32).cast(),
+            std::mem::size_of::<u32>() as u32,
+            &mut ret_len,
+        );
+        CloseHandle(token);
+        ok != 0 && elevated != 0
+    }
+}
+
+fn current_desktop_name() -> Option<String> {
+    const UOI_NAME: i32 = 2;
+
+    unsafe {
+        let desk = GetThreadDesktop(GetCurrentThreadId());
+        if desk.is_null() {
+            return None;
+        }
+        let mut buf = [0u16; 256];
+        let mut needed: u32 = 0;
+        if GetUserObjectInformationW(
+            desk,
+            UOI_NAME,
+            buf.as_mut_ptr().cast(),
+            (buf.len() * 2) as u32,
+            &mut needed,
+        ) == 0
+        {
+            return None;
+        }
+        let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+        Some(String::from_utf16_lossy(&buf[..len]))
+    }
+}
+
+fn diagnose_ipc_error() -> String {
+    if !is_everything_running() {
+        return "无法连接到 Everything：未检测到 Everything.exe 进程，请先启动 Everything。"
+            .to_string();
+    }
+    if let Some(desk) = current_desktop_name() {
+        if !desk.eq_ignore_ascii_case("Default") {
+            return format!(
+                "无法连接到 Everything：检测到 Everything.exe 正在运行，但当前进程位于隔离桌面（{desk}），Windows 窗口消息 IPC 无法跨桌面通信。请在正常桌面环境中运行。"
+            );
+        }
+    }
+    if !is_process_elevated() {
+        return "无法连接到 Everything：检测到 Everything.exe 正在运行，可能是它以管理员身份运行而当前服务为普通权限（UIPI 拦截了 IPC）。请在 Everything 设置中取消“以管理员身份运行”（推荐启用 Everything Service），或以管理员身份启动 AI 客户端。"
+            .to_string();
+    }
+    "无法连接到 Everything（IPC 错误码 2）：Everything.exe 正在运行且当前已是管理员权限，请检查 Everything 是否开启了 IPC。".to_string()
 }
 
 // ---------------------------------------------------------------------------
@@ -392,9 +541,7 @@ pub fn query(options: &QueryOptions) -> Result<QueryResult, String> {
         if ok == 0 {
             let code = (api.get_last_error)();
             return Err(match code {
-                EVERYTHING_ERROR_IPC => "无法连接到 Everything。请确认 Everything 正在后台运行；\
-                                         如果它以管理员身份运行，本服务也必须以管理员身份运行。"
-                    .to_string(),
+                EVERYTHING_ERROR_IPC => diagnose_ipc_error(),
                 other => format!("Everything 查询失败，错误码 {other}"),
             });
         }
@@ -467,9 +614,7 @@ pub fn count(options: &QueryOptions) -> Result<CountResult, String> {
         if ok == 0 {
             let code = (api.get_last_error)();
             return Err(match code {
-                EVERYTHING_ERROR_IPC => {
-                    "无法连接到 Everything。请确认 Everything 正在后台运行。".to_string()
-                }
+                EVERYTHING_ERROR_IPC => diagnose_ipc_error(),
                 other => format!("Everything 查询失败，错误码 {other}"),
             });
         }
